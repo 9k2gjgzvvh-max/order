@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音声注文 → Excel → LINE</title>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; margin: 0; padding: 16px; background: #f5f6f8; color: #222; max-width: 640px; margin-inline: auto; }
+  h1 { font-size: 20px; margin: 4px 0 16px; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  label { font-size: 13px; color: #555; display: block; margin-bottom: 4px; }
+  input, textarea { width: 100%; font-size: 16px; padding: 10px; border: 1px solid #ccc; border-radius: 8px; }
+  textarea { min-height: 90px; resize: vertical; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  button { font-size: 16px; padding: 12px; border: none; border-radius: 10px; cursor: pointer; width: 100%; }
+  #micBtn { background: #e53935; color: #fff; font-size: 18px; padding: 16px; }
+  #micBtn.listening { background: #555; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .6; } }
+  .sub { background: #e8eaed; color: #222; }
+  .line { background: #06c755; color: #fff; font-weight: bold; }
+  .xl { background: #1d6f42; color: #fff; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th, td { border-bottom: 1px solid #eee; padding: 4px; text-align: left; }
+  td input { padding: 6px; font-size: 15px; }
+  td.del { width: 34px; }
+  td.del button { padding: 6px; background: #fdecea; color: #c62828; }
+  .hint { font-size: 12px; color: #777; margin-top: 6px; line-height: 1.5; }
+  .warn { background:#fff4e5; border:1px solid #ffb74d; border-radius:8px; padding:10px; font-size:14px; line-height:1.6; }
+  .warn a { display:inline-block; margin-top:6px; background:#06c755; color:#fff; padding:8px 12px; border-radius:8px; text-decoration:none; font-weight:bold; }
+  #status { font-size: 13px; color: #c62828; min-height: 1em; margin-top: 6px; white-space: pre-line; line-height:1.5; }
+  .stack > * + * { margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>🎤 音声注文 → Excel → LINE</h1>
+
+<div class="card stack">
+  <div class="row">
+    <div><label>お客様・店舗名</label><input id="customer" placeholder="例：山田商店"></div>
+    <div><label>納品日</label><input id="deliveryDate" type="date"></div>
+  </div>
+</div>
+
+<div class="card stack">
+  <div id="envWarn" class="warn" hidden></div>
+  <button id="micBtn">🎤 話して注文を入力</button>
+  <div id="status"></div>
+  <button class="sub" id="kbMicBtn">⌨️ キーボードの音声入力を使う（どの端末でもOK）</button>
+  <div id="kbHelp" class="hint" hidden>
+    下の入力欄にカーソルが入ったら、キーボードの <b>🎤マイクボタン</b> を押して話してください。<br>
+    ・iPhone：キーボード右下（または左下）のマイク<br>
+    ・Android：キーボード上部のマイク（Gboard）<br>
+    話し終えたら「↓ 表に追加」を押します。
+  </div>
+  <label>聞き取った内容（直接入力・修正もできます）</label>
+  <textarea id="speech" placeholder="例：トマト3箱、キャベツ10個、玉ねぎ5キロ"></textarea>
+  <button class="sub" id="parseBtn">↓ 表に追加</button>
+  <div class="hint">「品名 数量 単位」を「、」や「と」で区切って話してください。<br>
+  例：「トマト3箱、キャベツ10個と玉ねぎ5キロ」</div>
+</div>
+
+<div class="card">
+  <table>
+    <thead><tr><th>品名</th><th style="width:70px">数量</th><th style="width:70px">単位</th><th></th></tr></thead>
+    <tbody id="tbody"></tbody>
+  </table>
+  <div class="row" style="margin-top:8px">
+    <button class="sub" id="addRowBtn">＋ 行を追加</button>
+    <button class="sub" id="clearBtn">全てクリア</button>
+  </div>
+</div>
+
+<div class="card stack">
+  <button class="line" id="shareBtn">LINEで送る（Excelファイル）</button>
+  <button class="line" id="lineTextBtn" style="opacity:.85">LINEで送る（テキストのみ）</button>
+  <button class="xl" id="downloadBtn">Excelをダウンロード</button>
+  <div class="hint">「LINEで送る（Excelファイル）」→ 共有メニューで <b>LINE</b> を選び、送り先を選択してください。<br>
+  共有に対応していない端末ではExcelがダウンロードされるので、LINEのトークでファイルを添付してください。</div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const tbody = $('tbody');
+const STORAGE_KEY = 'voiceOrderRows';
+$('deliveryDate').value = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
+
+// ---------- 表 ----------
+function addRow(item = '', qty = '', unit = '') {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td><input class="item"></td><td><input class="qty" inputmode="decimal"></td>
+    <td><input class="unit"></td><td class="del"><button title="削除">✕</button></td>`;
+  tr.querySelector('.item').value = item;
+  tr.querySelector('.qty').value = qty;
+  tr.querySelector('.unit').value = unit;
+  tr.querySelector('button').onclick = () => { tr.remove(); save(); };
+  tr.addEventListener('input', save);
+  tbody.appendChild(tr);
+}
+function getRows() {
+  return [...tbody.querySelectorAll('tr')].map(tr => ({
+    item: tr.querySelector('.item').value.trim(),
+    qty: tr.querySelector('.qty').value.trim(),
+    unit: tr.querySelector('.unit').value.trim(),
+  })).filter(r => r.item);
+}
+function save() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    rows: getRows(), customer: $('customer').value, date: $('deliveryDate').value }));
+}
+(function load() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (d) { d.rows.forEach(r => addRow(r.item, r.qty, r.unit)); $('customer').value = d.customer || ''; if (d.date) $('deliveryDate').value = d.date; }
+  } catch {}
+  if (!tbody.children.length) addRow();
+})();
+$('customer').oninput = save; $('deliveryDate').oninput = save;
+$('addRowBtn').onclick = () => addRow();
+$('clearBtn').onclick = () => { if (confirm('全てクリアしますか？')) { tbody.innerHTML = ''; addRow(); $('speech').value = ''; save(); } };
+
+// ---------- 音声テキスト → 品目 ----------
+const UNITS = ['ケース','ダース','パック','キロ','グラム','リットル','ミリ','本','個','箱','袋','枚','束','玉','株','kg','g','L','缶','瓶','杯','台','セット','組','足','反','尾','匹','切れ','人前','皿'];
+// 「つ」は直後が区切りの時だけ単位扱い（「三つ葉」対策）
+const UNIT_RE = [...UNITS].sort((a, b) => b.length - a.length).join('|') + '|つ(?=\\s|[、,，。]|$|と|あと|それ|ください|下さい|お願い)';
+function kanjiToNum(s) {
+  const d = { 〇:0, 零:0, 一:1, 二:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9 };
+  const u = { 十:10, 百:100, 千:1000 };
+  let total = 0, cur = 0;
+  for (const ch of s) {
+    if (ch in d) cur = d[ch];
+    else if (ch in u) { total += (cur || 1) * u[ch]; cur = 0; }
+  }
+  return total + cur;
+}
+function normalize(t) {
+  const unitRe = UNIT_RE;
+  return t.replace(/[０-９．]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+          .replace(new RegExp(`[〇一二三四五六七八九十百千]+(?=\\s*(?:${unitRe}|[、,，。\\s]|$))`, 'g'), m => String(kanjiToNum(m)));
+}
+function parseOrder(text) {
+  const unitRe = UNIT_RE;
+  let t = normalize(text);
+  // 「数量+単位」の直後で区切る（「と」「あと」等の接続語も区切りとして除去）
+  t = t.replace(new RegExp(`(\\d+(?:\\.\\d+)?\\s*(?:${unitRe})?(?:ずつ)?)\\s*(?:と|それから|あと|それと|で)?`, 'g'), '$1\n');
+  const results = [];
+  for (let p of t.split(/[、,，。\n]/)) {
+    p = p.replace(/\s+/g, '').replace(/^(あと|それから|それと|と)/, '')
+         .replace(/(ください|下さい|お願いします|おねがいします|ほしい|欲しい)$/, '');
+    if (!p) continue;
+    const m = p.match(new RegExp(`^(.*?)[をがは]?(\\d+(?:\\.\\d+)?)(${unitRe})?(?:ずつ)?$`));
+    if (m && m[1]) results.push({ item: m[1], qty: m[2], unit: m[3] || '' });
+    else if (m && results.length && !results[results.length-1].qty) { Object.assign(results[results.length-1], { qty: m[2], unit: m[3] || '' }); }
+    else results.push({ item: p.replace(/[をがは]$/, ''), qty: '', unit: '' });
+  }
+  return results;
+}
+$('parseBtn').onclick = () => {
+  const items = parseOrder($('speech').value);
+  if (!items.length) return;
+  // 空行を除去してから追加
+  [...tbody.querySelectorAll('tr')].forEach(tr => { if (!tr.querySelector('.item').value.trim()) tr.remove(); });
+  items.forEach(r => addRow(r.item, r.qty, r.unit));
+  $('speech').value = '';
+  save();
+};
+
+// ---------- 音声認識 ----------
+const ua = navigator.userAgent;
+const isIOS = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isAndroid = /Android/.test(ua);
+const inLine = /\bLine\//i.test(ua);
+const inOtherApp = /FBAN|FBAV|Instagram|Twitter|KAKAOTALK|YJApp|; wv\)/i.test(ua);
+const inFrame = (() => { try { return window.self !== window.top; } catch { return true; } })();
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false, base = '', started = false;
+
+function warn(html) { $('envWarn').innerHTML = html; $('envWarn').hidden = false; }
+function status(msg) { $('status').textContent = msg; }
+function permHelp() {
+  if (isIOS) return 'iPhone：「設定」→「プライバシーとセキュリティ」→「マイク」と「音声認識」で Safari（またはChrome）をオンにし、さらに「設定」→「Siri」で「Siriと音声入力」/「設定」→「一般」→「キーボード」→「音声入力」をオンにしてください。その後ページを再読み込みしてください。';
+  if (isAndroid) return 'Android：アドレスバー左の🔒（設定）→「権限」→「マイク」を許可してください。Chromeアプリ自体のマイク権限（端末の「設定」→「アプリ」→「Chrome」→「権限」）も確認してください。';
+  return 'ブラウザのアドレスバーの🔒からマイクを許可してください。';
+}
+
+// 起動時の環境チェック
+(function checkEnv() {
+  if (inLine) {
+    const u = new URL(location.href); u.searchParams.set('openExternalBrowser', '1');
+    warn('LINEの中のブラウザでは音声認識が使えません。下のボタンで Safari / Chrome で開き直してください。<br><a href="' + u.href + '">ブラウザで開く</a>');
+  } else if (inOtherApp) {
+    warn('アプリ内ブラウザでは音声認識が使えません。右上のメニュー（…）から「ブラウザで開く」「Safariで開く」を選んでください。');
+  } else if (location.protocol === 'file:' || !window.isSecureContext) {
+    warn('このページはファイルを直接開いているか、https ではないため、マイクが使えません。<br>https のアドレス（Netlify・GitHub Pages など）に置いて開いてください。<br>それまでは下の「キーボードの音声入力」が使えます。');
+  } else if (inFrame) {
+    warn('別のページの中に埋め込まれているため、マイクが使えない場合があります。このページのアドレスを直接 Safari / Chrome で開いてください。');
+  } else if (!SR) {
+    warn('このブラウザは音声認識に対応していません。' + (isIOS ? 'iPhoneは <b>Safari</b> で開いてください（iOS 14.5以降）。' : '<b>Google Chrome</b> で開いてください。') + '<br>下の「キーボードの音声入力」ならこのままでも使えます。');
+  }
+  if (!SR) { $('micBtn').disabled = true; $('micBtn').style.opacity = .5; $('micBtn').textContent = '🎤 このブラウザでは使えません'; }
+})();
+
+$('kbMicBtn').onclick = () => {
+  $('kbHelp').hidden = false;
+  const t = $('speech'); t.focus();
+  t.setSelectionRange(t.value.length, t.value.length);
+  t.scrollIntoView({ block: 'center', behavior: 'smooth' });
+};
+
+function setListeningUI(on) {
+  $('micBtn').classList.toggle('listening', on);
+  $('micBtn').textContent = on ? '⏹ 聞き取り中…タップで終了' : '🎤 話して注文を入力';
+}
+
+function newRecognizer() {
+  const r = new SR();
+  r.lang = 'ja-JP';
+  r.interimResults = true;
+  r.maxAlternatives = 1;
+  // iPhone(Safari) は continuous が不安定なので1発話ずつ認識して自動で再開する
+  r.continuous = !isIOS;
+  r.onstart = () => { started = true; status('🎙 聞き取り中です。品名と数量を話してください。'); };
+  r.onresult = e => {
+    let finalText = '', interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript;
+      e.results[i].isFinal ? finalText += t + '、' : interim += t;
+    }
+    base += finalText;
+    $('speech').value = base + interim;
+  };
+  r.onerror = e => {
+    const msg = {
+      'not-allowed': 'マイク（または音声認識）の使用が許可されていません。\n' + permHelp(),
+      'service-not-allowed': '音声認識サービスが使えません。\n' + permHelp(),
+      'audio-capture': 'マイクが見つからないか、他のアプリが使用中です。通話中・録音中のアプリを閉じてください。',
+      'network': '音声認識にはインターネット接続が必要です。電波の良い場所で再度お試しください。',
+      'language-not-supported': '日本語の音声認識に対応していません。Chrome または Safari をお使いください。',
+    }[e.error];
+    if (e.error === 'no-speech' || e.error === 'aborted') return; // 無音などは自動再開に任せる
+    listening = false; setListeningUI(false);
+    status(msg || ('音声認識エラー: ' + e.error));
+  };
+  r.onend = () => {
+    if (listening) setTimeout(() => { if (listening) { try { r.start(); } catch { stop(); } } }, 250);
+    else stop();
+  };
+  return r;
+}
+
+function stop() {
+  listening = false;
+  try { rec && rec.stop(); } catch {}
+  setListeningUI(false);
+  if (started && !$('status').textContent.startsWith('マイク')) status('');
+  if ($('speech').value.trim()) $('parseBtn').click(); // 終了時に自動で表へ
+}
+
+$('micBtn').onclick = () => {
+  if (!SR) return $('kbMicBtn').click();
+  if (listening) return stop();
+  base = $('speech').value.trim() ? $('speech').value.replace(/、?$/, '、') : '';
+  started = false; listening = true;
+  rec = rec || newRecognizer();
+  try { rec.start(); } catch (err) { try { rec.abort(); } catch {} rec = newRecognizer(); try { rec.start(); } catch { listening = false; status('音声認識を開始できませんでした。ページを再読み込みしてください。'); return; } }
+  setListeningUI(true);
+  status('マイクを準備中…（許可を求められたら「許可」を押してください）');
+  // 数秒たっても始まらなければ案内
+  setTimeout(() => {
+    if (listening && !started) {
+      listening = false; try { rec.abort(); } catch {} setListeningUI(false);
+      status('マイクが起動しませんでした。\n' + permHelp() + '\nまたは「キーボードの音声入力」を使ってください。');
+    }
+  }, 6000);
+};
+
+// ---------- Excel 作成 ----------
+function buildWorkbook() {
+  const rows = getRows();
+  if (!rows.length) { alert('注文が入力されていません'); return null; }
+  const now = new Date();
+  const aoa = [
+    ['注文書'],
+    ['お客様', $('customer').value],
+    ['納品日', $('deliveryDate').value],
+    ['作成日時', now.toLocaleString('ja-JP')],
+    [],
+    ['No.', '品名', '数量', '単位'],
+    ...rows.map((r, i) => [i + 1, r.item, r.qty === '' || isNaN(r.qty) ? r.qty : Number(r.qty), r.unit]),
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [{ wch: 10 }, { wch: 28 }, { wch: 10 }, { wch: 10 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, '注文');
+  const stamp = now.toISOString().slice(0, 10).replace(/-/g, '');
+  const name = `注文_${($('customer').value || 'お客様').replace(/[\\/:*?"<>|]/g, '')}_${stamp}.xlsx`;
+  return { wb, name, rows };
+}
+function orderText(rows) {
+  return `【注文】${$('customer').value || ''}\n納品日：${$('deliveryDate').value}\n` +
+    rows.map(r => `・${r.item}　${r.qty}${r.unit}`).join('\n');
+}
+function download(b) {
+  const blob = new Blob([XLSX.write(b.wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = b.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+$('downloadBtn').onclick = () => { const b = buildWorkbook(); if (b) download(b); };
+
+$('shareBtn').onclick = async () => {
+  const b = buildWorkbook(); if (!b) return;
+  const data = XLSX.write(b.wb, { bookType: 'xlsx', type: 'array' });
+  const file = new File([data], b.name, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: b.name }); }
+    catch (e) { if (e.name !== 'AbortError') { alert('共有に失敗しました。ダウンロードします。'); download(b); } }
+  } else {
+    download(b);
+    alert('この端末はファイル共有に非対応のため、Excelをダウンロードしました。LINEのトークでファイルを添付して送ってください。');
+  }
+};
+
+$('lineTextBtn').onclick = () => {
+  const rows = getRows();
+  if (!rows.length) return alert('注文が入力されていません');
+  location.href = 'https://line.me/R/share?text=' + encodeURIComponent(orderText(rows));
+};
+</script>
+</body>
+</html>
