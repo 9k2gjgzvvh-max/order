@@ -7,7 +7,7 @@
 <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <style>
   * { box-sizing: border-box; }
-  body { font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; margin: 0; padding: 16px; background: #f5f6f8; color: #222; max-width: 640px; margin-inline: auto; }
+  body { font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; margin: 0; padding: 16px; background: #f5f6f8; color: #222; max-width: 1000px; margin-inline: auto; }
   h1 { font-size: 20px; margin: 4px 0 16px; }
   .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
   label { font-size: 13px; color: #555; display: block; margin-bottom: 4px; }
@@ -25,6 +25,11 @@
   table { width: 100%; border-collapse: collapse; font-size: 15px; }
   th, td { border-bottom: 1px solid #eee; padding: 4px; text-align: left; }
   td input { padding: 6px; font-size: 15px; }
+  .tscroll { overflow-x: auto; }
+  .tscroll table { min-width: 640px; }
+  td:nth-child(1) input, td:nth-child(2) input { min-width: 100px; }
+  td:nth-child(n+3):nth-child(-n+7) input { min-width: 62px; }
+  .total { text-align: right; font-size: 14px; color: #444; margin-top: 6px; }
   td.del { width: 34px; }
   td.del button { padding: 6px; background: #fdecea; color: #c62828; }
   .hint { font-size: 12px; color: #777; margin-top: 6px; line-height: 1.5; }
@@ -39,9 +44,10 @@
 
 <div class="card stack">
   <div class="row">
+    <div><label>お客様番号</label><input id="custNo" inputmode="numeric" placeholder="例：1024"></div>
     <div><label>お客様・店舗名</label><input id="customer" placeholder="例：山田商店"></div>
-    <div><label>納品日</label><input id="deliveryDate" type="date"></div>
   </div>
+  <div><label>納品日</label><input id="deliveryDate" type="date"></div>
 </div>
 
 <div class="card stack">
@@ -56,21 +62,27 @@
     話し終えたら「↓ 表に追加」を押します。
   </div>
   <label>聞き取った内容（直接入力・修正もできます）</label>
-  <textarea id="speech" placeholder="例：トマト3箱、キャベツ10個、玉ねぎ5キロ"></textarea>
+  <textarea id="speech" placeholder="例：お客様番号 1024　バラ サムライ 秀 70センチ 100本入り 5ケース 80円"></textarea>
   <button class="sub" id="parseBtn">↓ 表に追加</button>
-  <div class="hint">「品名 数量 単位」を「、」や「と」で区切って話してください。<br>
-  例：「トマト3箱、キャベツ10個と玉ねぎ5キロ」</div>
+  <div class="hint">
+  <b>お客様番号：</b>最初に「お客様番号 1024」（「客番 1024」でもOK）と話すと番号欄に入ります。<br>
+  <b>話し方：</b>「品目 品種 等級 階級 入り数 口数 単価」の順に、少し間をあけて話してください。<br>
+  例：「バラ　サムライ　秀　70センチ　100本入り　5ケース　80円」<br>
+  複数の品目は「<b>次</b>」で区切ります。例：「…80円 次 カーネーション …」<br>
+  項目名を言ってもOK：「品目 バラ 品種 サムライ 階級 70 入り数 100 口数 5 単価 80」<br>
+  間違いは下の表で直接直せます。</div>
 </div>
 
 <div class="card">
-  <table>
-    <thead><tr><th>品名</th><th style="width:70px">数量</th><th style="width:70px">単位</th><th></th></tr></thead>
+  <div class="tscroll"><table>
+    <thead><tr><th>品目</th><th>品種</th><th>等級</th><th>階級</th><th>入り数</th><th>口数</th><th>単価</th><th></th></tr></thead>
     <tbody id="tbody"></tbody>
-  </table>
+  </table></div>
   <div class="row" style="margin-top:8px">
     <button class="sub" id="addRowBtn">＋ 行を追加</button>
     <button class="sub" id="clearBtn">全てクリア</button>
   </div>
+  <div class="total" id="total"></div>
 </div>
 
 <div class="card stack">
@@ -88,81 +100,155 @@ const STORAGE_KEY = 'voiceOrderRows';
 $('deliveryDate').value = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
 
 // ---------- 表 ----------
-function addRow(item = '', qty = '', unit = '') {
+const FIELDS = [
+  { key: 'item',  label: '品目' },
+  { key: 'variety', label: '品種' },
+  { key: 'grade', label: '等級' },
+  { key: 'size',  label: '階級' },
+  { key: 'per',   label: '入り数' },
+  { key: 'count', label: '口数', num: true },
+  { key: 'price', label: '単価', num: true },
+];
+function addRow(r = {}) {
   const tr = document.createElement('tr');
-  tr.innerHTML = `<td><input class="item"></td><td><input class="qty" inputmode="decimal"></td>
-    <td><input class="unit"></td><td class="del"><button title="削除">✕</button></td>`;
-  tr.querySelector('.item').value = item;
-  tr.querySelector('.qty').value = qty;
-  tr.querySelector('.unit').value = unit;
-  tr.querySelector('button').onclick = () => { tr.remove(); save(); };
+  tr.innerHTML = FIELDS.map(f => `<td><input class="${f.key}"${f.num ? ' inputmode="decimal"' : ''}></td>`).join('') +
+    '<td class="del"><button title="削除">✕</button></td>';
+  FIELDS.forEach(f => tr.querySelector('.' + f.key).value = r[f.key] ?? '');
+  tr.querySelector('.del button').onclick = () => { tr.remove(); save(); };
   tr.addEventListener('input', save);
   tbody.appendChild(tr);
 }
 function getRows() {
-  return [...tbody.querySelectorAll('tr')].map(tr => ({
-    item: tr.querySelector('.item').value.trim(),
-    qty: tr.querySelector('.qty').value.trim(),
-    unit: tr.querySelector('.unit').value.trim(),
-  })).filter(r => r.item);
+  return [...tbody.querySelectorAll('tr')].map(tr => {
+    const r = {}; FIELDS.forEach(f => r[f.key] = tr.querySelector('.' + f.key).value.trim()); return r;
+  }).filter(r => FIELDS.some(f => r[f.key]));
+}
+const toNum = v => { const n = Number(String(v).replace(/[,，円]/g, '')); return v !== '' && !isNaN(n) ? n : null; };
+function updateTotal() {
+  const rows = getRows();
+  const cases = rows.reduce((a, r) => a + (toNum(r.count) || 0), 0);
+  // 生花は1本あたり単価 → 単価 × 入り数(本) × 口数
+  const yen = rows.reduce((a, r) => a + (toNum(r.count) || 0) * (toNum(r.per) || 1) * (toNum(r.price) || 0), 0);
+  $('total').textContent = rows.length ? `${rows.length}品目　口数合計 ${cases}　金額目安（単価×入り数×口数）${yen.toLocaleString()}円` : '';
 }
 function save() {
+  updateTotal();
   localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    rows: getRows(), customer: $('customer').value, date: $('deliveryDate').value }));
+    rows: getRows(), custNo: $('custNo').value, customer: $('customer').value, date: $('deliveryDate').value }));
 }
 (function load() {
   try {
     const d = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (d) { d.rows.forEach(r => addRow(r.item, r.qty, r.unit)); $('customer').value = d.customer || ''; if (d.date) $('deliveryDate').value = d.date; }
+    if (d) {
+      // 旧形式（品名・数量・単位）からの引き継ぎ
+      d.rows.forEach(r => addRow('variety' in r || 'count' in r ? r : { item: r.item, count: r.qty, per: r.unit && r.unit !== '' ? '' : '' }));
+      $('custNo').value = d.custNo || ''; $('customer').value = d.customer || ''; if (d.date) $('deliveryDate').value = d.date;
+    }
   } catch {}
   if (!tbody.children.length) addRow();
+  updateTotal();
 })();
-$('customer').oninput = save; $('deliveryDate').oninput = save;
+['custNo', 'customer', 'deliveryDate'].forEach(id => $(id).oninput = save);
 $('addRowBtn').onclick = () => addRow();
 $('clearBtn').onclick = () => { if (confirm('全てクリアしますか？')) { tbody.innerHTML = ''; addRow(); $('speech').value = ''; save(); } };
 
-// ---------- 音声テキスト → 品目 ----------
-const UNITS = ['ケース','ダース','パック','キロ','グラム','リットル','ミリ','本','個','箱','袋','枚','束','玉','株','kg','g','L','缶','瓶','杯','台','セット','組','足','反','尾','匹','切れ','人前','皿'];
-// 「つ」は直後が区切りの時だけ単位扱い（「三つ葉」対策）
-const UNIT_RE = [...UNITS].sort((a, b) => b.length - a.length).join('|') + '|つ(?=\\s|[、,，。]|$|と|あと|それ|ください|下さい|お願い)';
+// ---------- 音声テキスト → 項目 ----------
 function kanjiToNum(s) {
   const d = { 〇:0, 零:0, 一:1, 二:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9 };
   const u = { 十:10, 百:100, 千:1000 };
-  let total = 0, cur = 0;
+  let total = 0, sec = 0, cur = 0;
   for (const ch of s) {
     if (ch in d) cur = d[ch];
-    else if (ch in u) { total += (cur || 1) * u[ch]; cur = 0; }
+    else if (ch in u) { sec += (cur || 1) * u[ch]; cur = 0; }
+    else if (ch === '万') { total += (sec + cur || 1) * 10000; sec = 0; cur = 0; }
   }
-  return total + cur;
+  return total + sec + cur;
 }
+const KANA_EDGE_L = '(?<![ァ-ヴー])', KANA_EDGE_R = '(?![ァ-ヴー])';
 function normalize(t) {
-  const unitRe = UNIT_RE;
-  return t.replace(/[０-９．]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
-          .replace(new RegExp(`[〇一二三四五六七八九十百千]+(?=\\s*(?:${unitRe}|[、,，。\\s]|$))`, 'g'), m => String(kanjiToNum(m)));
+  t = t.replace(/[０-９．Ａ-Ｚａ-ｚ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+       .replace(/(\d),(?=\d{3})/g, '$1')
+       // 漢数字 → 数字（単位・区切りの直前のみ。「三つ葉」「七味」は残す）
+       .replace(/[〇一二三四五六七八九十百千万]+(?=\s*(?:円|入|センチ|cm|キロ|kg|ケース|箱|口|個|玉|本|袋|パック|束|枚|等|L|M|S|[、,，。\s]|$))/g, m => String(kanjiToNum(m)))
+       .replace(/(\d)\s*万\s*(\d*)/g, (m, a, b) => String(Number(a) * 10000 + Number(b || 0)));
+  // 音声で出やすいサイズ表記をアルファベットに
+  const sz = [['スリーエル|3エル', '3L'], ['ツーエル|2エル|ダブルエル', '2L'], ['エルエル', 'LL'], ['エル', 'L'], ['エム', 'M'], ['ツーエス|2エス', '2S'], ['エス', 'S']];
+  for (const [k, v] of sz) t = t.replace(new RegExp(KANA_EDGE_L + '(?:' + k + ')' + KANA_EDGE_R, 'g'), ' ' + v + ' ');
+  return t;
+}
+const KEYS = { 品目: 'item', 品種: 'variety', 等級: 'grade', 階級: 'size', 入り数: 'per', 入数: 'per', いりすう: 'per', 口数: 'count', くちすう: 'count', 単価: 'price', たんか: 'price' };
+const GRADE_RE = /(特秀|赤秀|青秀|秀品|秀|特優|優品|優|良品|良|特選|特級|A品|B品|C品|[1-3]等|無等級|規格外|訳あり)/;
+const SIZE_RE  = /^(?:[2-5]L|LL|L|M|S|2S|3S|SS|2M|特大|大|中|小|\d+玉|\d+L|\d+cm)$/i;
+
+function parseItem(text) {
+  const r = { item: '', variety: '', grade: '', size: '', per: '', count: '', price: '' };
+  let t = normalize(text).replace(/(ください|下さい|お願いします|おねがいします)/g, ' ');
+  // ① 項目名つき（「品目 トマト 口数 10」）
+  const keyRe = new RegExp('(' + Object.keys(KEYS).join('|') + ')(?:は|が)?', 'g');
+  if (keyRe.test(t)) {
+    const parts = t.split(new RegExp('(' + Object.keys(KEYS).join('|') + ')(?:は|が)?'));
+    let rest = parts[0];
+    for (let i = 1; i < parts.length; i += 2) r[KEYS[parts[i]]] = parts[i + 1].replace(/[、,，\s]+/g, ' ').trim();
+    if (r.count) r.count = (r.count.match(/\d+(?:\.\d+)?/) || [r.count])[0];
+    if (r.per && /^\d+\s*(本|入り?)?$/.test(r.per)) r.per = r.per.match(/\d+/)[0];
+    if (r.size) r.size = r.size.replace(/^(\d+)\s*(センチ|cm)?$/, '$1cm');
+    if (r.price) r.price = (r.price.match(/\d+(?:\.\d+)?/) || [r.price])[0];
+    t = rest; // 項目名より前に言った言葉は通常の解析へ
+    if (!t.trim()) return r;
+  }
+  const take = (re, key, fmt = m => m[1]) => { if (r[key]) return; const m = t.match(re); if (m) { r[key] = fmt(m); t = t.replace(m[0], ' '); } };
+  take(/単価\s*(\d+(?:\.\d+)?)/, 'price');
+  take(/(\d+(?:\.\d+)?)\s*円/, 'price');
+  take(/(\d+)\s*(?:センチ|cm|CM|㎝)/, 'size', m => m[1] + 'cm');
+  take(/(\d+)\s*(?:本|束|鉢|個|枚|袋|パック)?\s*(?:入り|入)/, 'per');
+  take(/(\d+)\s*本(?!入)/, 'per');
+  take(/(\d+(?:\.\d+)?)\s*(キロ|kg|KG|Kg)/, 'per', m => m[1] + 'kg');
+  take(/(\d+)\s*(?:ケース|箱|個口|口|ケ|c|C|コ)(?![a-zA-Zァ-ヴー])/, 'count');
+  take(/(\d+)\s*玉/, 'size', m => m[1] + '玉');
+  // 等級（漢字1字の誤検出を避け、区切りや数字・サイズの前だけ）
+  take(new RegExp(GRADE_RE.source + '(?=\\s|[、,，]|$|[0-9LMS]|特大|大|中|小)'), 'grade', m => m[1].replace(/品$/, '') || m[1]);
+  // 残りを単語に分ける
+  const words = t.split(/[\s、,，]+/).filter(Boolean);
+  const rest = [];
+  for (const w of words) {
+    if (!r.size && SIZE_RE.test(w)) r.size = w.toUpperCase();
+    else if (!r.grade && new RegExp('^' + GRADE_RE.source + '$').test(w)) r.grade = w.replace(/品$/, '');
+    else if (/^\d+(?:\.\d+)?$/.test(w)) { if (!r.count) r.count = w; else if (!r.price) r.price = w; else rest.push(w); }
+    else {
+      // くっついた語の末尾のサイズ（例「桃太郎L」）
+      const m = w.match(/^(.+?[^A-Za-z])([2-5]?L|LL|M|2?S)$/);
+      if (m && !r.size) { r.size = m[2]; rest.push(m[1]); } else rest.push(w);
+    }
+  }
+  if (rest.length) r.item = rest[0].replace(/[をがは]$/, '');
+  if (rest.length > 1) r.variety = rest.slice(1).join(' ');
+  return r;
 }
 function parseOrder(text) {
-  const unitRe = UNIT_RE;
-  let t = normalize(text);
-  // 「数量+単位」の直後で区切る（「と」「あと」等の接続語も区切りとして除去）
-  t = t.replace(new RegExp(`(\\d+(?:\\.\\d+)?\\s*(?:${unitRe})?(?:ずつ)?)\\s*(?:と|それから|あと|それと|で)?`, 'g'), '$1\n');
-  const results = [];
-  for (let p of t.split(/[、,，。\n]/)) {
-    p = p.replace(/\s+/g, '').replace(/^(あと|それから|それと|と)/, '')
-         .replace(/(ください|下さい|お願いします|おねがいします|ほしい|欲しい)$/, '');
-    if (!p) continue;
-    const m = p.match(new RegExp(`^(.*?)[をがは]?(\\d+(?:\\.\\d+)?)(${unitRe})?(?:ずつ)?$`));
-    if (m && m[1]) results.push({ item: m[1], qty: m[2], unit: m[3] || '' });
-    else if (m && results.length && !results[results.length-1].qty) { Object.assign(results[results.length-1], { qty: m[2], unit: m[3] || '' }); }
-    else results.push({ item: p.replace(/[をがは]$/, ''), qty: '', unit: '' });
+  return text.split(/\n|。|次は|次|つぎ|それから|あと(?=\s|、)/)
+    .map(s => s.trim()).filter(s => s.replace(/[、,，\s]/g, ''))
+    .map(parseItem).filter(r => Object.values(r).some(v => v));
+}
+// 「お客様番号 1024」「客番 1024番」などを取り出して番号欄へ
+const CUST_RE = /(?:お客様番号|お客さま番号|お客さん番号|おきゃくさま番号|お客番号|客番号|顧客番号|得意先番号|客番|お客様|お客さん|お得意様)\s*(?:は|が|の)?\s*(?:番号\s*(?:は|が)?)?\s*((?:[0-9０-９〇一二三四五六七八九十百千万\s-]|ゼロ|れい)+)\s*(?:番|番です|です)?(?=[、,，。\s]|$)/;
+function extractCustNo(text) {
+  const m = text.match(CUST_RE);
+  if (!m) return { text, no: '' };
+  let v = m[1].replace(/\s|-/g, '').replace(/ゼロ|れい/g, '0')
+    .replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  if (/[〇一二三四五六七八九十百千万]/.test(v)) {
+    // 「いちぜろにーよん」のような1桁ずつの読み（一〇二四）はそのまま並べる
+    v = /[十百千万]/.test(v) ? String(kanjiToNum(v)) : v.replace(/[〇一二三四五六七八九]/g, c => '〇一二三四五六七八九'.indexOf(c));
   }
-  return results;
+  return { text: text.replace(m[0], ' '), no: v };
 }
 $('parseBtn').onclick = () => {
-  const items = parseOrder($('speech').value);
-  if (!items.length) return;
-  // 空行を除去してから追加
-  [...tbody.querySelectorAll('tr')].forEach(tr => { if (!tr.querySelector('.item').value.trim()) tr.remove(); });
-  items.forEach(r => addRow(r.item, r.qty, r.unit));
+  const c = extractCustNo($('speech').value);
+  if (c.no) { $('custNo').value = c.no; save(); }
+  const items = parseOrder(c.text);
+  if (!items.length) { $('speech').value = ''; return; }
+  [...tbody.querySelectorAll('tr')].forEach(tr => { if (![...tr.querySelectorAll('input')].some(i => i.value.trim())) tr.remove(); });
+  items.forEach(addRow);
   $('speech').value = '';
   save();
 };
@@ -283,24 +369,31 @@ function buildWorkbook() {
   const now = new Date();
   const aoa = [
     ['注文書'],
-    ['お客様', $('customer').value],
+    ['お客様番号', $('custNo').value],
+    ['お客様名', $('customer').value],
     ['納品日', $('deliveryDate').value],
     ['作成日時', now.toLocaleString('ja-JP')],
     [],
-    ['No.', '品名', '数量', '単位'],
-    ...rows.map((r, i) => [i + 1, r.item, r.qty === '' || isNaN(r.qty) ? r.qty : Number(r.qty), r.unit]),
+    ['No.', ...FIELDS.map(f => f.label)],
+    ...rows.map((r, i) => [i + 1, ...FIELDS.map(f => {
+      const v = r[f.key];
+      if (f.num) { const n = toNum(v); return n === null ? v : n; }
+      return /^\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+    })]),
   ];
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!cols'] = [{ wch: 10 }, { wch: 28 }, { wch: 10 }, { wch: 10 }];
+  ws['!cols'] = [{ wch: 10 }, { wch: 14 }, { wch: 14 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 8 }, { wch: 10 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '注文');
-  const stamp = now.toISOString().slice(0, 10).replace(/-/g, '');
-  const name = `注文_${($('customer').value || 'お客様').replace(/[\\/:*?"<>|]/g, '')}_${stamp}.xlsx`;
+  const p2 = n => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}`;
+  const who = [$('custNo').value, $('customer').value].filter(Boolean).join('_') || 'お客様';
+  const name = `注文_${who.replace(/[\\/:*?"<>|\s]/g, '')}_${stamp}.xlsx`;
   return { wb, name, rows };
 }
 function orderText(rows) {
-  return `【注文】${$('customer').value || ''}\n納品日：${$('deliveryDate').value}\n` +
-    rows.map(r => `・${r.item}　${r.qty}${r.unit}`).join('\n');
+  return `【注文】${$('custNo').value ? 'No.' + $('custNo').value + ' ' : ''}${$('customer').value || ''}\n納品日：${$('deliveryDate').value}\n` +
+    rows.map(r => `・${[r.item, r.variety, r.grade, r.size, /^\d+$/.test(r.per) ? r.per + '本入' : r.per].filter(Boolean).join(' ')}　${r.count ? r.count + '口' : ''}${r.price ? '　@' + r.price + '円' : ''}`).join('\n');
 }
 function download(b) {
   const blob = new Blob([XLSX.write(b.wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
